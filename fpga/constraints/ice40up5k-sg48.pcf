@@ -1,0 +1,54 @@
+# -----------------------------------------------------------------------------
+# ice40up5k-sg48.pcf - Pin constraints for sensor_hub_top on the custom carrier
+# -----------------------------------------------------------------------------
+# Device : Lattice iCE40UP5K-SG48ITR (QFN-48 + exposed pad)
+# Tool   : nextpnr-ice40 --up5k --package sg48 --pcf ice40up5k-sg48.pcf
+# Clock  : 12 MHz external crystal on pin 2 (IOB_6a, net CLK_12M)
+#
+# Each line: set_io <verilog port> <SG48 pin name>  ; physical pin / net
+# Only signal ports are listed here; power and configuration pins are wired on
+# the board (see docs/pinout.md) and are not part of nextpnr's --pcf file.
+# Pin names match the KiCad symbol ICE40UP5K-SG48ITR and the Lattice SG48
+# pinout; nextpnr-ice40 also accepts the numeric physical pin instead.
+# -----------------------------------------------------------------------------
+
+# ---- Clock ------------------------------------------------------------------
+set_io clk_12m     IOB_6a        # pin  2, CLK_12M (12 MHz crystal)
+
+# ---- FT232H MPSSE SPI (ADBUS0..3) -------------------------------------------
+set_io spi_sck     IOB_9b        # pin  3, SPI_SCK
+set_io spi_mosi    IOB_8a        # pin  4, SPI_MOSI
+set_io spi_miso    IOB_13b       # pin  6, SPI_MISO
+set_io spi_cs_n    IOB_16a       # pin  9, SPI_CS_N
+
+# ---- MCP3208 SPI ADC --------------------------------------------------------
+set_io adc_cs_n    IOB_18a       # pin 10, ADC_CS_N
+set_io adc_sclk    IOB_20a       # pin 11, ADC_SCLK
+set_io adc_mosi    IOB_22a       # pin 12, ADC_MOSI
+set_io adc_miso    IOB_24a       # pin 13, ADC_MISO
+set_io adc_done    IOB_5b        # pin 45, ADC_DONE
+
+# ---- PWM outputs (expansion header J2) --------------------------------------
+set_io pwm[0]      IOB_31b       # pin 18, PWM0
+set_io pwm[1]      IOB_29b       # pin 19, PWM1
+set_io pwm[2]      IOB_25b_G3    # pin 20, PWM2
+set_io pwm[3]      IOB_23b       # pin 21, PWM3
+
+# ---- Bidirectional GPIO (expansion header J2) -------------------------------
+set_io gpio[0]     IOT_37a       # pin 23, GPIO0
+set_io gpio[1]     IOT_36b       # pin 25, GPIO1
+set_io gpio[2]     IOT_39a       # pin 26, GPIO2
+set_io gpio[3]     IOT_38b       # pin 27, GPIO3
+set_io gpio[4]     IOT_41a       # pin 28, GPIO4
+set_io gpio[5]     IOT_42b       # pin 31, GPIO5
+set_io gpio[6]     IOT_43a       # pin 32, GPIO6
+set_io gpio[7]     IOT_44b       # pin 34, GPIO7
+
+# ---- Front-panel button and external trigger --------------------------------
+set_io user_btn_n  IOT_46b_G0    # pin 35, USER_BTN_N (active low)
+set_io ext_trig    IOT_49a       # pin 43, EXT_TRIG
+
+# ---- On-board RGB LED (open-drain, LEDs from +3V3 to pin) -------------------
+set_io rgb0        RGB0          # pin 39, LED_RGB0
+set_io rgb1        RGB1          # pin 40, LED_RGB1
+set_io rgb2        RGB2          # pin 41, LED_RGB2
