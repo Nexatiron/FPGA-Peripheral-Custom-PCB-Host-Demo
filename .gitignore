@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+
+# FPGA build output
+fpga/build/
+*.vvp
+*.vcd
+*.wlf
+*.asc
+*.bit
+*.bin
+
+# KiCad local state
+*.kicad_prl
+fpga_autosave-*
+*-bak
+*.lck

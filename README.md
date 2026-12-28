@@ -1,132 +1,111 @@
-# Sensor Hub Host (FT232H SPI)
+# FPGA Peripheral + Custom PCB + Host Demo
 
-This directory contains a small Python host-side starter kit for the iCE40UP5K sensor hub peripheral. It talks to the FPGA over SPI mode 0 using an FT232H USB-to-SPI bridge (MPSSE).
+A complete sensor-hub starter kit that runs from RTL to a KiCad board to host software:
 
-## Files
+- **FPGA peripheral** — `sensor_hub_top` in Verilog for the Lattice iCE40UP5K (SG48). It exposes 16-bit registers over SPI: 8 GPIO, 4 PWM channels, RGB LED control, a 12-bit ADC interface (MCP3208) with a 16-entry sample FIFO, and a heartbeat.
+- **Custom PCB** — a 90 x 65 mm, 2-layer KiCad carrier board with USB-C, an FT232H USB-to-SPI bridge, the iCE40UP5K, a W25Q32 configuration flash, an MCP3208 ADC and two expansion headers. The schematic, board and project files come from one Python design spec (`design/design_spec.py`).
+- **Host demo** — a Python application that talks to the board through the FT232H (SPI mode 0). A built-in simulator runs the demo and tests with no hardware.
 
-- `sensor_hub.py` – transport abstraction, FT232H transport (`pyftdi`), and high-level `SensorHub` register API.
-- `sensor_hub_sim.py` – deterministic simulator (no hardware) implementing the same register behavior for tests/demos.
-- `demo.py` – CLI for info/read/write/burst/GPIO/PWM/ADC/LED operations and a scripted demo.
-- `test_host.py` – `unittest` suite for the simulator/API.
-- `requirements.txt` – Python dependency for real hardware (`pyftdi`).
+**Result:** The host test suite passes 14/14 tests on the built-in simulator. The FPGA testbench is self-checking and ends with `27 checks, 0 errors` and `TESTBENCH PASSED`. The PCB design is complete in KiCad and **not yet manufactured**.
 
-## Wiring / FT232H MPSSE pin map
+## Block diagram
 
-The host expects the FT232H in MPSSE SPI mode:
-
-| FT232H pin | Signal | Direction | Notes |
-|---|---|---:|---|
-| ADBUS0 | SCLK | out | SPI clock, mode 0 (CPOL=0, CPHA=0) |
-| ADBUS1 | MOSI | out | MSB-first |
-| ADBUS2 | MISO | in | MSB-first |
-| ADBUS3 | CS# | out | Held low for the full register transaction/burst |
-| ACBUS0 | FPGA_CRESET_N | out | Active-low FPGA reset (optional host control) |
-| ACBUS1 | FPGA_CDONE | in | Configuration done (optional readback) |
-
-Power/reset note: after POR/reset, wait at least ~1 ms before accessing registers (the RTL reset stretch is ~21 us at 12 MHz; 1 ms is a safe host-side delay).
-
-## SPI register framing
-
-Each 16-bit register access is 3 bytes with CS# held low:
-
-- byte0: `{R/W, addr[6:0]}` where bit7 is `1=read`, `0=write`
-- byte1: data[15:8] for write, or `0x00` dummy for read
-- byte2: data[7:0] for write, or `0x00` dummy for read
-
-Burst transfers keep CS# low: send one command byte then `N*2` data bytes for consecutive registers (address auto-increments). For reads, MISO byte 0 is dummy and subsequent MISO bytes are the returned register words.
-
-## Setup
-
-Python 3 is required. The simulator and tests have no third-party dependencies.
-
-For real FT232H hardware:
-
-```bash
-python3 -m pip install -r host/requirements.txt
+```
+ USB-C ──► FT232H (MPSSE SPI master) ──SPI mode 0──► iCE40UP5K sensor_hub_top
+                                                      │
+                ┌─────────────────────────────────────┼──────────────────────────┐
+                ▼                                     ▼                          ▼
+        MCP3208 12-bit ADC                4x PWM + 8x GPIO header (J2)    RGB LED, heartbeat
+        (8 inputs on header J3)           user button, external trigger
 ```
 
-### FTDI driver / udev (Linux)
+The FT232H also reaches the W25Q32 flash to program the bitstream with `iceprog`.
 
-`pyftdi` uses `libusb`/`pyusb` and typically requires udev access to the FT232H.
+## Repository layout
 
-Example udev rule (`/etc/udev/rules.d/99-ftdi.rules`):
-
-```udev
-SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6014", MODE="0666", GROUP="plugdev"
+```
+design/    Single-source spec + KiCad schematic / PCB / project generators
+fpga/      Verilog RTL, PCF constraints, self-checking testbench, build scripts
+pcb/       Generated KiCad schematic, board and project files
+host/      Python host driver, device simulator, CLI demo, unit tests
+docs/      Board pinout and wiring reference
 ```
 
-Then reload rules:
+## FPGA design (`fpga/`)
+
+| File | Purpose |
+|---|---|
+| `rtl/sensor_hub_top.v` | Top level: register file, interrupts, FIFO, LED patterns, reset stretch |
+| `rtl/spi_slave.v` | SPI mode 0 slave, 16-bit register access and burst transfers |
+| `rtl/spi_adc_master.v` | SPI master for the MCP3208 (single-ended and differential reads) |
+| `rtl/pwm.v` | 4-channel PWM with one shared period register |
+| `rtl/gpio.v` | 8-bit GPIO with direction and pull-ups |
+| `tb/tb_sensor_hub.v` | Self-checking testbench (27 checks, 0 errors) |
+| `tb/ice40_cells_sim.v` | Behavioural models for `SB_GB`, `SB_IO`, `SB_RGBA_DRV` |
+| `constraints/ice40up5k-sg48.pcf` | Pin constraints for the SG48 package |
+| `scripts/sim.sh`, `scripts/build.sh` | Simulation, and Yosys → nextpnr-ice40 → icepack build |
+
+- Clock: 12 MHz external oscillator. All timings come from this clock.
+- SPI: mode 0, MSB first, 3-byte register access (command, data high, data low). Bursts auto-increment the address.
+- 17 registers at `0x00`–`0x10`: `ID` (`0x1C40`), `STATUS`, `CONTROL`, ADC config and data, ADC FIFO, GPIO, PWM, `LED_CTRL`, `ADC_INTERVAL`.
+- Writes to read-only registers set a sticky `WP_ERR` flag. A short frame sets `FRAME_ERR`. Both clear on a `STATUS` read.
+
+### Simulate and build
 
 ```bash
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+./fpga/scripts/sim.sh      # iverilog self-checking testbench
+./fpga/scripts/build.sh    # full bitstream build (needs yosys, nextpnr-ice40, icepack)
 ```
 
-You may also need to unload/conflict with kernel FTDI serial drivers depending on distro (`ftdi_sio`/`usbserial`) when using MPSSE via libusb.
+Tool setup, programming with `iceprog` and a troubleshooting table are in [`fpga/docs/build.md`](fpga/docs/build.md). The full register map is in [`fpga/docs/register_map.md`](fpga/docs/register_map.md).
 
-## CLI usage
+## Custom PCB (`pcb/`, `design/`)
 
-Run from the project root (or `host/` by adjusting paths):
+| Item | Value |
+|---|---|
+| Board | 90 x 65 mm, 2 layers, 1.6 mm FR-4 |
+| Rules | 0.20 mm min track, 0.15 mm min clearance, 0.60/0.30 mm vias |
+| Size | 52 components, 59 nets |
+| Main parts | USB-C 16P, USBLC6-2SC6 ESD protection, FT232H (QFN-48), iCE40UP5K-SG48, W25Q32JV flash, MCP3208 ADC, 3.3 V / 2.5 V / 1.2 V LDOs, RGB LED, 12 MHz oscillator |
+| Files | `pcb/sensor_hub.kicad_pro`, `.kicad_sch`, `.kicad_pcb` (KiCad 10 format) |
+
+All board data lives in `design/design_spec.py`. Three scripts read the same spec, so RTL, pins, schematic and board stay in step:
 
 ```bash
-# Simulator (default when no --device is given)
+python3 design/gen_schematic.py   # writes pcb/sensor_hub.kicad_sch
+python3 design/gen_pcb.py         # writes pcb/sensor_hub.kicad_pcb (A* router + ground pour)
+python3 design/gen_project.py     # writes pcb/sensor_hub.kicad_pro
+```
+
+> **Before manufacturing:** the board is a design that has not been built or tested. Open the project in KiCad, run ERC and DRC, and check the items in [`docs/pinout.md`](docs/pinout.md) §8 (datasheet items to double-check before manufacturing). Pin nets, power rails and FT232H pin map are in [`docs/pinout.md`](docs/pinout.md).
+
+## Host software (`host/`)
+
+- `sensor_hub.py` — transport layer, FT232H transport (`pyftdi`) and a high-level `SensorHub` register API.
+- `sensor_hub_sim.py` — deterministic device simulator with the same register behaviour, so tests and the demo need no hardware.
+- `demo.py` — command-line tool: read/write registers, bursts, GPIO, PWM, ADC reads and streams, LED control.
+- `test_host.py` — 14 unit tests for the simulator and API.
+
+```bash
+# Run the tests (no hardware, no extra packages)
+python3 -m unittest discover -s host -v
+
+# Try the demo with the simulator
 python3 host/demo.py --sim info
 python3 host/demo.py --sim demo
-
-# Read/write registers
-python3 host/demo.py --sim read 0x00
-python3 host/demo.py --sim write 0x06 0x00A5
-python3 host/demo.py --sim burst 0x08 5
-
-# GPIO (dir/out optional)
-python3 host/demo.py --sim gpio 0xFF 0x0F
-
-# PWM
-python3 host/demo.py --sim pwm --period 2400 --duty 0:600 --duty 1:1200 --duty 2:1800 --duty 3:2400
-
-# ADC one-shot / stream
+python3 host/demo.py --sim pwm --period 2400 --duty 0:600 --duty 1:1200
 python3 host/demo.py --sim adc --channel 2
-python3 host/demo.py --sim adc --channel 0 --stream 8
 
-# LED control
-python3 host/demo.py --sim led --current 0x5 --rgb 0x5 --manual
+# Talk to the real board (needs: python3 -m pip install -r host/requirements.txt)
+python3 host/demo.py --device ftdi://ftdi:232h/1 info
 ```
 
-Real hardware example:
+Wiring, FT232H pin map, SPI framing and CLI examples are in [`host/README.md`](host/README.md).
 
-```bash
-python3 host/demo.py --device ftdi://ftdi:232h/1 --freq 1000000 info
-python3 host/demo.py --device ftdi://ftdi:232h/1 adc --channel 0 --stream 16
-```
+## License
 
-## Running tests
+[MIT](LICENSE) © 2026 Nexatiron
 
-```bash
-python3 -m unittest discover -s host -v
-```
+---
 
-## API quick start
-
-```python
-from sensor_hub import FtdiSpiTransport, SensorHub
-from sensor_hub_sim import SimSensorHub
-
-# Hardware
-# hub = SensorHub(FtdiSpiTransport("ftdi://ftdi:232h/1", frequency=1_000_000))
-# hub.reset()  # optional if ACBUS GPIO reset is wired/configured
-
-# Simulator
-hub = SimSensorHub()
-print(hex(hub.read_id()))
-print(hub.read_status())
-hub.gpio_set_dir(0xFF)
-hub.gpio_write(0x55)
-sample = hub.adc_read_channel(0)
-print(sample)
-```
-
-## Notes
-
-- `read_status()` returns decoded fields and corresponds to a STATUS register read; hardware clears `WP_ERR`/`FRAME_ERR` and ADC-valid sticky state on STATUS read.
-- `FtdiSpiTransport.reset_fpga()` is best-effort and depends on pyftdi GPIO access to ACBUS pins. If unavailable, reset the FPGA externally and wait 1 ms before register access.
-- The simulator is deterministic and advances ADC/auto-FIFO state during register accesses (no background threads), making it suitable for unit tests and CI.
+*Built by [Nexatiron](https://github.com/Nexatiron) — Silicon & Hardware Design Studio.*
