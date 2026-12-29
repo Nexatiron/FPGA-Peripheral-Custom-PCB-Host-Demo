@@ -12,9 +12,13 @@ test suite, and CLI let you exercise the design with or without hardware.
 
 ![3D render of the sensor hub PCB](docs/images/board_3d.png)
 
-**2D copper layers (F.Cu, B.Cu, F.SilkS, Edge.Cuts)**
+**Front copper + silkscreen (F.Cu, F.SilkS, Edge.Cuts)**
 
-![2D copper layer plot of the sensor hub PCB](docs/images/board_layers.png)
+![Front copper layer of the sensor hub PCB](docs/images/board_front.png)
+
+**Back copper + silkscreen (B.Cu, B.SilkS, Edge.Cuts, mirrored)**
+
+![Back copper layer of the sensor hub PCB](docs/images/board_back.png)
 
 **Schematic**
 
@@ -56,8 +60,9 @@ To regenerate previews locally:
 
 ```bash
 kicad-cli pcb render --side top --width 1400 --height 1000 -o docs/images/board_3d.png pcb/sensor_hub.kicad_pcb
-kicad-cli pcb export pdf --layers F.Cu,B.Cu,F.SilkS,Edge.Cuts -o /tmp/board_layers.pdf pcb/sensor_hub.kicad_pcb
-pdftoppm -png -r 150 -singlefile /tmp/board_layers.pdf docs/images/board_layers
+kicad-cli pcb export svg --layers F.Cu,F.SilkS,Edge.Cuts --mode-single --page-size-mode 2 --exclude-drawing-sheet -o /tmp/front.svg pcb/sensor_hub.kicad_pcb
+kicad-cli pcb export svg --layers B.Cu,B.SilkS,Edge.Cuts --mirror --mode-single --page-size-mode 2 --exclude-drawing-sheet -o /tmp/back.svg pcb/sensor_hub.kicad_pcb
+# Convert the SVGs to PNG (e.g. via Inkscape, rsvg-convert, or a browser screenshot)
 kicad-cli sch export pdf -o /tmp/schematic.pdf pcb/sensor_hub.kicad_sch
 pdftoppm -png -r 150 -singlefile /tmp/schematic.pdf docs/images/schematic
 ```
