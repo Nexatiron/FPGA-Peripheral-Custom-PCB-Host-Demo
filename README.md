@@ -1,111 +1,106 @@
-# FPGA Peripheral + Custom PCB + Host Demo
+# FPGA Sensor Hub — Custom PCB + Host Demo
 
-A complete sensor-hub starter kit that runs from RTL to a KiCad board to host software:
+A complete USB-attached sensor hub built around a **Lattice iCE40UP5K** FPGA and an
+**FT232H** USB-to-SPI bridge on a custom carrier PCB. The FPGA exposes a 16-bit
+register interface over SPI mode 0, with an MCP3208 SPI ADC master, 8-bit GPIO,
+4-channel PWM, and a 16-entry ADC sample FIFO. A Python host library, simulator,
+test suite, and CLI let you exercise the design with or without hardware.
 
-- **FPGA peripheral** — `sensor_hub_top` in Verilog for the Lattice iCE40UP5K (SG48). It exposes 16-bit registers over SPI: 8 GPIO, 4 PWM channels, RGB LED control, a 12-bit ADC interface (MCP3208) with a 16-entry sample FIFO, and a heartbeat.
-- **Custom PCB** — a 90 x 65 mm, 2-layer KiCad carrier board with USB-C, an FT232H USB-to-SPI bridge, the iCE40UP5K, a W25Q32 configuration flash, an MCP3208 ADC and two expansion headers. The schematic, board and project files come from one Python design spec (`design/design_spec.py`).
-- **Host demo** — a Python application that talks to the board through the FT232H (SPI mode 0). A built-in simulator runs the demo and tests with no hardware.
+## Hardware previews
 
-**Result:** The host test suite passes 14/14 tests on the built-in simulator. The FPGA testbench is self-checking and ends with `27 checks, 0 errors` and `TESTBENCH PASSED`. The PCB design is complete in KiCad and **not yet manufactured**.
+**3D board render (top)**
 
-## Block diagram
+![3D render of the sensor hub PCB](docs/images/board_3d.png)
 
-```
- USB-C ──► FT232H (MPSSE SPI master) ──SPI mode 0──► iCE40UP5K sensor_hub_top
-                                                      │
-                ┌─────────────────────────────────────┼──────────────────────────┐
-                ▼                                     ▼                          ▼
-        MCP3208 12-bit ADC                4x PWM + 8x GPIO header (J2)    RGB LED, heartbeat
-        (8 inputs on header J3)           user button, external trigger
-```
+**2D copper layers (F.Cu, B.Cu, F.SilkS, Edge.Cuts)**
 
-The FT232H also reaches the W25Q32 flash to program the bitstream with `iceprog`.
+![2D copper layer plot of the sensor hub PCB](docs/images/board_layers.png)
+
+**Schematic**
+
+![Sensor hub schematic](docs/images/schematic.png)
+
+> Preview images are generated from the KiCad sources in `pcb/`. The current
+> auto-generated routing is **not fabrication-ready** — `kicad-cli pcb drc`
+> reports shorts, clearance violations, and crossing tracks (ERC passes with
+> 0 violations). Use the schematic/layout as a starting point and re-route before
+> ordering boards.
 
 ## Repository layout
 
-```
-design/    Single-source spec + KiCad schematic / PCB / project generators
-fpga/      Verilog RTL, PCF constraints, self-checking testbench, build scripts
-pcb/       Generated KiCad schematic, board and project files
-host/      Python host driver, device simulator, CLI demo, unit tests
-docs/      Board pinout and wiring reference
-```
+| Path | Contents |
+|------|----------|
+| `fpga/rtl/` | Verilog RTL (`sensor_hub_top`, `spi_slave`, `spi_adc_master`, `gpio`, `pwm`) |
+| `fpga/tb/` | Self-checking Icarus Verilog testbench + iCE40 cell simulation models |
+| `fpga/constraints/` | iCE40UP5K-SG48 pin constraints (`.pcf`) |
+| `fpga/scripts/` | `sim.sh` (testbench) and `build.sh` (Yosys → nextpnr-ice40 → icepack) |
+| `fpga/docs/` | [Build/programming guide](fpga/docs/build.md), [register map](fpga/docs/register_map.md) |
+| `pcb/` | KiCad schematic, PCB, and project files (`sensor_hub.*`) |
+| `docs/` | [Board pinout & wiring reference](docs/pinout.md), preview images |
+| `design/` | Python generators that produce the KiCad schematic, PCB, and project from a shared spec |
+| `host/` | Python host API, FT232H MPSSE transport, deterministic simulator, CLI demo, and unit tests ([host README](host/README.md)) |
 
-## FPGA design (`fpga/`)
+## Opening the PCB in KiCad
 
-| File | Purpose |
-|---|---|
-| `rtl/sensor_hub_top.v` | Top level: register file, interrupts, FIFO, LED patterns, reset stretch |
-| `rtl/spi_slave.v` | SPI mode 0 slave, 16-bit register access and burst transfers |
-| `rtl/spi_adc_master.v` | SPI master for the MCP3208 (single-ended and differential reads) |
-| `rtl/pwm.v` | 4-channel PWM with one shared period register |
-| `rtl/gpio.v` | 8-bit GPIO with direction and pull-ups |
-| `tb/tb_sensor_hub.v` | Self-checking testbench (27 checks, 0 errors) |
-| `tb/ice40_cells_sim.v` | Behavioural models for `SB_GB`, `SB_IO`, `SB_RGBA_DRV` |
-| `constraints/ice40up5k-sg48.pcf` | Pin constraints for the SG48 package |
-| `scripts/sim.sh`, `scripts/build.sh` | Simulation, and Yosys → nextpnr-ice40 → icepack build |
+The KiCad files are **KiCad 10.0** format and require KiCad 10.x to open.
 
-- Clock: 12 MHz external oscillator. All timings come from this clock.
-- SPI: mode 0, MSB first, 3-byte register access (command, data high, data low). Bursts auto-increment the address.
-- 17 registers at `0x00`–`0x10`: `ID` (`0x1C40`), `STATUS`, `CONTROL`, ADC config and data, ADC FIFO, GPIO, PWM, `LED_CTRL`, `ADC_INTERVAL`.
-- Writes to read-only registers set a sticky `WP_ERR` flag. A short frame sets `FRAME_ERR`. Both clear on a `STATUS` read.
+1. Open `pcb/sensor_hub.kicad_pro` from KiCad's project manager, then click the
+   PCB editor icon (or open `pcb/sensor_hub.kicad_pcb` directly).
+2. `pcb/sensor_hub.kicad_prl` (saved viewport/visible layers) is intentionally
+   not committed. On first open, press **Home** to zoom to fit and ensure
+   `F.Cu`, `B.Cu`, `Edge.Cuts`, and `F.SilkS` are enabled in the Appearance panel.
+3. The schematic uses **global labels** instead of drawn wires to connect nets,
+   so symbols appear unlinked only if you expect wire segments.
 
-### Simulate and build
+To regenerate previews locally:
 
 ```bash
-./fpga/scripts/sim.sh      # iverilog self-checking testbench
-./fpga/scripts/build.sh    # full bitstream build (needs yosys, nextpnr-ice40, icepack)
+kicad-cli pcb render --side top --width 1400 --height 1000 -o docs/images/board_3d.png pcb/sensor_hub.kicad_pcb
+kicad-cli pcb export pdf --layers F.Cu,B.Cu,F.SilkS,Edge.Cuts -o /tmp/board_layers.pdf pcb/sensor_hub.kicad_pcb
+pdftoppm -png -r 150 -singlefile /tmp/board_layers.pdf docs/images/board_layers
+kicad-cli sch export pdf -o /tmp/schematic.pdf pcb/sensor_hub.kicad_sch
+pdftoppm -png -r 150 -singlefile /tmp/schematic.pdf docs/images/schematic
 ```
 
-Tool setup, programming with `iceprog` and a troubleshooting table are in [`fpga/docs/build.md`](fpga/docs/build.md). The full register map is in [`fpga/docs/register_map.md`](fpga/docs/register_map.md).
+## Quick start
 
-## Custom PCB (`pcb/`, `design/`)
-
-| Item | Value |
-|---|---|
-| Board | 90 x 65 mm, 2 layers, 1.6 mm FR-4 |
-| Rules | 0.20 mm min track, 0.15 mm min clearance, 0.60/0.30 mm vias |
-| Size | 52 components, 59 nets |
-| Main parts | USB-C 16P, USBLC6-2SC6 ESD protection, FT232H (QFN-48), iCE40UP5K-SG48, W25Q32JV flash, MCP3208 ADC, 3.3 V / 2.5 V / 1.2 V LDOs, RGB LED, 12 MHz oscillator |
-| Files | `pcb/sensor_hub.kicad_pro`, `.kicad_sch`, `.kicad_pcb` (KiCad 10 format) |
-
-All board data lives in `design/design_spec.py`. Three scripts read the same spec, so RTL, pins, schematic and board stay in step:
+### Simulate the FPGA
 
 ```bash
-python3 design/gen_schematic.py   # writes pcb/sensor_hub.kicad_sch
-python3 design/gen_pcb.py         # writes pcb/sensor_hub.kicad_pcb (A* router + ground pour)
-python3 design/gen_project.py     # writes pcb/sensor_hub.kicad_pro
+./fpga/scripts/sim.sh
 ```
 
-> **Before manufacturing:** the board is a design that has not been built or tested. Open the project in KiCad, run ERC and DRC, and check the items in [`docs/pinout.md`](docs/pinout.md) §8 (datasheet items to double-check before manufacturing). Pin nets, power rails and FT232H pin map are in [`docs/pinout.md`](docs/pinout.md).
+Requires `iverilog` and `vvp` (e.g. from [oss-cad-suite](https://github.com/YosysHQ/oss-cad-suite-build/releases)).
 
-## Host software (`host/`)
-
-- `sensor_hub.py` — transport layer, FT232H transport (`pyftdi`) and a high-level `SensorHub` register API.
-- `sensor_hub_sim.py` — deterministic device simulator with the same register behaviour, so tests and the demo need no hardware.
-- `demo.py` — command-line tool: read/write registers, bursts, GPIO, PWM, ADC reads and streams, LED control.
-- `test_host.py` — 14 unit tests for the simulator and API.
+### Build the bitstream
 
 ```bash
-# Run the tests (no hardware, no extra packages)
-python3 -m unittest discover -s host -v
+./fpga/scripts/build.sh
+```
 
-# Try the demo with the simulator
+Requires `yosys`, `nextpnr-ice40`, and `icepack`; output lands in `fpga/build/`.
+See [fpga/docs/build.md](fpga/docs/build.md) for toolchain setup and flash programming.
+
+### Run the host demo (no hardware needed)
+
+```bash
 python3 host/demo.py --sim info
 python3 host/demo.py --sim demo
-python3 host/demo.py --sim pwm --period 2400 --duty 0:600 --duty 1:1200
-python3 host/demo.py --sim adc --channel 2
-
-# Talk to the real board (needs: python3 -m pip install -r host/requirements.txt)
-python3 host/demo.py --device ftdi://ftdi:232h/1 info
+python3 -m unittest discover -s host -v
 ```
 
-Wiring, FT232H pin map, SPI framing and CLI examples are in [`host/README.md`](host/README.md).
+For real hardware, install `host/requirements.txt` (`pyftdi`) and pass
+`--device ftdi://ftdi:232h/1`. See [host/README.md](host/README.md) for the full
+CLI, wiring map, and API.
+
+## Regenerating the KiCad files
+
+The `design/` scripts share `design_spec.py` as the single source of truth for
+nets, pin assignments, and design rules. Run `python3 design/gen_schematic.py`,
+`gen_pcb.py`, and `gen_project.py` to regenerate the corresponding files in `pcb/`
+(note: `gen_project.py` currently uses a KiCad demo `.kicad_pro` template from
+`/usr/share/kicad/demos/`).
 
 ## License
 
-[MIT](LICENSE) © 2026 Nexatiron
-
----
-
-*Built by [Nexatiron](https://github.com/Nexatiron) — Silicon & Hardware Design Studio.*
+[MIT](LICENSE) — Copyright (c) 2026 Nexatiron.
