@@ -4,8 +4,8 @@
 #
 # The installed pcbnew SWIG bindings segfault on footprint load in this
 # environment, so the board is written directly as KiCad S-expressions.
-# A 2-layer grid maze router (A*) connects every pad according to the
-# single-source netlist, followed by a B.Cu ground pour.
+# A 2-layer grid maze router with negotiated-congestion rip-up connects every
+# pad according to the single-source netlist, followed by a B.Cu ground pour.
 # -----------------------------------------------------------------------------
 """Generate and route sensor_hub.kicad_pcb from the single-source spec."""
 
@@ -16,8 +16,6 @@ import math
 import os
 import sys
 import time
-
-import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -45,8 +43,8 @@ CLEAR = spec.MIN_CLEARANCE                                # 0.15
 VIA_COST = 18.0
 
 # Inflation radii (distance from copper edge to grid-cell centre).
-# Keep the small 0.05 mm guard band rather than HALF_DIAG so 0.5 mm-pitch
-# QFN pads retain a clear escape corridor along their centre lines.
+# Keep a small guard band rather than HALF_DIAG so 0.5 mm-pitch QFN pads
+# retain a clear escape corridor along their centre lines.
 GUARD = 0.02
 R_PAD = CLEAR + TRACE_W / 2 + GUARD
 R_TRK = CLEAR + TRACE_W + GUARD
@@ -55,6 +53,10 @@ R_VTRK = CLEAR + VIA_D / 2 + TRACE_W / 2 + GUARD
 R_VVIA = VIA_D + CLEAR + GUARD
 
 LAYERS = ["F.Cu", "B.Cu"]
+
+# Occupancy arrays are flat lists indexed by cell = layer*NCELL + gy*NX + gx
+# (or gy*NX + gx for single-layer-via arrays).
+COUNT_KEYS = ("trk", "vtrk_trk", "vtrk_via", "via")
 
 
 def _get(node, key):
@@ -88,8 +90,6 @@ class Pad:
         self.shape = shape
         self.through = ("*.Cu" in layers or
                         ("F.Cu" in layers and "B.Cu" in layers))
-        layer_mask = 0b11 if self.through else (
-            0b01 if "F.Cu" in layers else (0b10 if "B.Cu" in layers else 0))
         self.cx = self.cy = 0.0
         self.grid = []
 
@@ -109,7 +109,6 @@ class Pad:
         l2 = vx * vx + vy * vy
         if l2 < 1e-12:
             return self.dist(x1, y1)
-        # Sample at <= 0.15 mm intervals (exact for convex pad shapes with margin)
         n = max(1, int(math.ceil(math.sqrt(l2) / 0.12)))
         best = 1e9
         for i in range(n + 1):
@@ -157,17 +156,49 @@ def load_pads() -> tuple[list[dict], list[Pad]]:
 
 
 class Router:
+    """2-layer grid maze router with negotiated-congestion rip-up.
+
+    Each routing iteration removes the previous route of every net, then routes
+    nets against soft conflict penalties from all other nets' copper.  Cells
+    involved in clearance violations accumulate a history penalty for the next
+    pass.  Iterating until conflicts and unrouted terminals reach zero yields a
+    DRC-clean board without hard-blocking fine-pitch escape corridors.
+    """
+
     def __init__(self, pads: list[Pad]):
         self.pads = pads
         self.net_names = list(spec.NETS)
         self.net_id = {n: i + 1 for i, n in enumerate(self.net_names)}
-        self.pad_owner = np.zeros((2, NY, NX), dtype=np.int16)
-        self.trk_owner = np.zeros((2, NY, NX), dtype=np.int16)
-        self.via_pad_owner = np.zeros((2, NY, NX), dtype=np.int16)
-        self.via_trk_owner = np.zeros((2, NY, NX), dtype=np.int16)
-        self.via_via_owner = np.zeros((NY, NX), dtype=np.int16)
-        self.segments = []      # (x1,y1,x2,y2,layer,net_id)
-        self.vias = []          # (x,y,net_id)
+        self.id_net = {i + 1: n for i, n in enumerate(self.net_names)}
+        # Static pad keep-outs (never modified during route rip-up)
+        self.base_pad_owner = [[0] * NCELL for _ in range(2)]
+        self.base_via_pad_owner = [[0] * NCELL for _ in range(2)]
+        self.edge_ok = [True] * NCELL
+        # Dynamic per-net keep-out counts (cells covered by N distinct nets)
+        self.trk_keep = [[0] * NCELL for _ in range(2)]        # track center vs track edge
+        self.vtrk_from_trk = [[0] * NCELL for _ in range(2)]   # via center vs track edge
+        self.vtrk_from_via = [[0] * NCELL for _ in range(2)]   # track center vs via edge
+        self.via_keep = [0] * NCELL                            # via center vs via edge
+        # Negotiated congestion: conflict cells and history costs
+        self.bad_trk = [[0.0] * NCELL for _ in range(2)]
+        self.bad_via = [0.0] * NCELL
+        self.h_trk = [[0.0] * NCELL for _ in range(2)]
+        self.h_via = [0.0] * NCELL
+        self.cost_trk = [[1.0] * NCELL for _ in range(2)]
+        self.cost_via = [1.0] * NCELL
+        self.routes: dict[int, tuple[list, list]] = {}
+        self.own: dict[int, dict[str, list[list[int]]]] = {}
+        self.segments: list = []      # flat (x1,y1,x2,y2,layer,nid)
+        self.vias: list = []          # flat (x,y,nid)
+        self._arrays = {
+            "trk": self.trk_keep,
+            "vtrk_trk": self.vtrk_from_trk,
+            "vtrk_via": self.vtrk_from_via,
+            "via": self.via_keep,
+        }
+        self._seg_cache: dict[tuple, list[int]] = {}
+        self._via_cache: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
+        self._anchor_cache: dict[tuple, tuple[int, int] | None] = {}
         self._build_pad_obstacles()
 
     @staticmethod
@@ -182,20 +213,9 @@ class Router:
     def _xy(gx, gy):
         return X0 + gx * PITCH, Y0 + gy * PITCH
 
-    def _mark_rect(self, arr, x1, y1, x2, y2, owner):
-        gx1 = max(0, int(math.floor(self._gx(x1))))
-        gx2 = min(NX - 1, int(math.ceil(self._gx(x2))))
-        gy1 = max(0, int(math.floor(self._gy(y1))))
-        gy2 = min(NY - 1, int(math.ceil(self._gy(y2))))
-        if gx1 > gx2 or gy1 > gy2:
-            return
-        sub = arr[gy1:gy2 + 1, gx1:gx2 + 1]
-        if owner < 0:
-            sub[:, :] = -1
-        else:
-            conflict = (sub != 0) & (sub != owner)
-            sub[sub == 0] = owner
-            sub[conflict] = -1
+    @staticmethod
+    def _cell(gy, gx):
+        return gy * NX + gx
 
     def _mark_pad(self, arr, p: Pad, radius: float, owner: int):
         ex = max(p.w, p.h) / 2 + radius
@@ -205,14 +225,16 @@ class Router:
         gy2 = min(NY - 1, int(math.ceil(self._gy(p.y + ex))))
         for gy in range(gy1, gy2 + 1):
             y = Y0 + gy * PITCH
+            row = gy * NX
             for gx in range(gx1, gx2 + 1):
                 x = X0 + gx * PITCH
                 if p.dist(x, y) <= radius:
-                    cur = arr[gy, gx]
+                    pos = row + gx
+                    cur = arr[pos]
                     if cur == 0:
-                        arr[gy, gx] = owner
+                        arr[pos] = owner
                     elif cur != owner:
-                        arr[gy, gx] = -1
+                        arr[pos] = -1
 
     def _build_pad_obstacles(self):
         for p in self.pads:
@@ -223,113 +245,173 @@ class Router:
             elif "B.Cu" in p.layers:
                 ls = [1]
             for l in ls:
-                self._mark_pad(self.pad_owner[l], p, R_PAD, nid)
-                self._mark_pad(self.via_pad_owner[l], p, R_VPAD, nid)
+                self._mark_pad(self.base_pad_owner[l], p, R_PAD, nid)
+                self._mark_pad(self.base_via_pad_owner[l], p, R_VPAD, nid)
         # keep copper inside board edge with clearance
         margin = CLEAR + TRACE_W / 2 + 0.3
-        for arr in (self.pad_owner, self.trk_owner,
-                    self.via_pad_owner, self.via_trk_owner):
-            arr[:, :int(margin / PITCH), :] = -1
-            arr[:, NY - int(margin / PITCH):, :] = -1
-            arr[:, :, :int(margin / PITCH)] = -1
-            arr[:, :, NX - int(margin / PITCH):] = -1
-        self.via_via_owner[:int(margin / PITCH), :] = -1
-        self.via_via_owner[NY - int(margin / PITCH):, :] = -1
-        self.via_via_owner[:, :int(margin / PITCH)] = -1
-        self.via_via_owner[:, NX - int(margin / PITCH):] = -1
+        m = int(margin / PITCH)
+        for gy in range(NY):
+            row = gy * NX
+            for gx in range(NX):
+                if gy < m or gy >= NY - m or gx < m or gx >= NX - m:
+                    self.edge_ok[row + gx] = False
+                    self.base_pad_owner[0][row + gx] = -1
+                    self.base_pad_owner[1][row + gx] = -1
+                    self.base_via_pad_owner[0][row + gx] = -1
+                    self.base_via_pad_owner[1][row + gx] = -1
 
-    def _mark_segment(self, x1, y1, x2, y2, layer: int, nid: int):
-        ex = max(R_TRK, R_VTRK) + 0.1
+    # ------------------------------------------------------------------
+    # Dynamic keep-out bookkeeping (subtract own net before routing it)
+    # ------------------------------------------------------------------
+    def _cells_segment(self, x1, y1, x2, y2, radius) -> list[int]:
+        key = (x1, y1, x2, y2, radius)
+        cached = self._seg_cache.get(key)
+        if cached is not None:
+            return cached
+        ex = radius + 0.1
         gx1 = max(0, int(math.floor((min(x1, x2) - ex - X0) / PITCH)))
         gx2 = min(NX - 1, int(math.ceil((max(x1, x2) + ex - X0) / PITCH)))
         gy1 = max(0, int(math.floor((min(y1, y2) - ex - Y0) / PITCH)))
         gy2 = min(NY - 1, int(math.ceil((max(y1, y2) + ex - Y0) / PITCH)))
         vx, vy = x2 - x1, y2 - y1
         l2 = vx * vx + vy * vy
+        out = []
         for gy in range(gy1, gy2 + 1):
             y = Y0 + gy * PITCH
+            row = gy * NX
             for gx in range(gx1, gx2 + 1):
                 x = X0 + gx * PITCH
                 t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((x - x1) * vx + (y - y1) * vy) / l2))
-                d = math.hypot(x - x1 - t * vx, y - y1 - t * vy)
-                if d <= R_TRK:
-                    cur = self.trk_owner[layer, gy, gx]
-                    if cur == 0:
-                        self.trk_owner[layer, gy, gx] = nid
-                    elif cur != nid:
-                        self.trk_owner[layer, gy, gx] = -1
-                if d <= R_VTRK:
-                    cur = self.via_trk_owner[layer, gy, gx]
-                    if cur == 0:
-                        self.via_trk_owner[layer, gy, gx] = nid
-                    elif cur != nid:
-                        self.via_trk_owner[layer, gy, gx] = -1
+                if math.hypot(x - x1 - t * vx, y - y1 - t * vy) <= radius:
+                    out.append(row + gx)
+        self._seg_cache[key] = out
+        return out
 
-    def _mark_via(self, gx, gy, nid):
-        r = int(math.ceil(R_VVIA / PITCH))
+    def _via_cells(self, gx, gy) -> tuple[list[int], list[int]]:
+        key = (gx, gy)
+        cached = self._via_cache.get(key)
+        if cached is not None:
+            return cached
+        r = int(math.ceil(max(R_VVIA, R_VTRK) / PITCH))
+        cv = []
+        ct = []
         for yy in range(max(0, gy - r), min(NY, gy + r + 1)):
+            row = yy * NX
             for xx in range(max(0, gx - r), min(NX, gx + r + 1)):
                 d = math.hypot((xx - gx) * PITCH, (yy - gy) * PITCH)
                 if d <= R_VVIA:
-                    cur = self.via_via_owner[yy, xx]
-                    if cur == 0:
-                        self.via_via_owner[yy, xx] = nid
-                    elif cur != nid:
-                        self.via_via_owner[yy, xx] = -1
+                    cv.append(row + xx)
+                if d <= R_VTRK:
+                    ct.append(row + xx)
+        self._via_cache[key] = (cv, ct)
+        return cv, ct
+
+    def _mark(self, key, layer, cells, own):
+        arr = self._arrays[key] if layer is None else self._arrays[key][layer]
+        for c in cells:
+            arr[c] += 1
+        own[key].append(list(cells))
+
+    def remove_net(self, nid):
+        if nid not in self.own:
+            return
+        for key, chunks in self.own.pop(nid).items():
+            arr = self._arrays[key]
+            flat = isinstance(arr[0], int)
+            for chunk in chunks:
+                if flat:
+                    for c in chunk:
+                        arr[c] -= 1
+                else:
+                    for c in chunk:
+                        arr[c // NCELL][c % NCELL] -= 1
+        self.routes.pop(nid, None)
+
+    def add_net(self, nid, segs, vias):
+        self.remove_net(nid)
+        own = {k: [] for k in COUNT_KEYS}
+        self.own[nid] = own
+        self.routes[nid] = (list(segs), list(vias))
+        for x1, y1, x2, y2, l, _ in segs:
+            self._mark("trk", l, self._cells_segment(x1, y1, x2, y2, R_TRK), own)
+            self._mark("vtrk_trk", l, self._cells_segment(x1, y1, x2, y2, R_VTRK), own)
+        for x, y, _ in vias:
+            gx = int(round(self._gx(x)))
+            gy = int(round(self._gy(y)))
+            cv, ct = self._via_cells(gx, gy)
+            self._mark("via", None, cv, own)
+            for l in (0, 1):
+                self._mark("vtrk_via", l, ct, own)
+
+    def flatten(self):
+        self.segments = []
+        self.vias = []
+        for nid, (segs, vias) in self.routes.items():
+            for s in segs:
+                self.segments.append((*s[:5], nid))
+            for v in vias:
+                self.vias.append((*v[:2], nid))
+
+    # ------------------------------------------------------------------
+    # A* path search with soft conflict penalties
+    # ------------------------------------------------------------------
+    def _track_penalty(self, pos, l):
+        return self.cost_trk[l][pos]
+
+    def _via_penalty(self, pos):
+        return self.cost_via[pos]
 
     def _anchor(self, p: Pad, nid: int, layer: int) -> tuple[int, int] | None:
+        key = (id(p), layer)
+        if key in self._anchor_cache:
+            return self._anchor_cache[key]
         gx = int(round(self._gx(p.x)))
         gy = int(round(self._gy(p.y)))
-        if 0 <= gx < NX and 0 <= gy < NY:
-            if self.pad_owner[layer, gy, gx] in (0, nid) and self.trk_owner[layer, gy, gx] in (0, nid):
-                return gx, gy
-        # search nearby cells that can be reached without violating clearance
+        owner = self.base_pad_owner[layer]
+        if (0 <= gx < NX and 0 <= gy < NY and self.edge_ok[gy * NX + gx]
+                and owner[gy * NX + gx] in (0, nid)):
+            self._anchor_cache[key] = (gx, gy)
+            return gx, gy
+        # search nearby cells that can be reached without hitting another pad
         best = None
         for rad in (1, 2, 3, 4):
             for dy in range(-rad, rad + 1):
                 for dx in range(-rad, rad + 1):
                     xx, yy = gx + dx, gy + dy
-                    if not (0 <= xx < NX and 0 <= yy < NY):
+                    if not (0 <= xx < NX and 0 <= yy < NY and self.edge_ok[yy * NX + xx]):
                         continue
-                    if (self.pad_owner[layer, yy, xx] in (0, nid)
-                            and self.trk_owner[layer, yy, xx] in (0, nid)):
-                        sx, sy = self._xy(xx, yy)
-                        if math.hypot(sx - p.x, sy - p.y) > 1.2:
+                    if owner[yy * NX + xx] not in (0, nid):
+                        continue
+                    sx, sy = self._xy(xx, yy)
+                    if math.hypot(sx - p.x, sy - p.y) > 1.2:
+                        continue
+                    for other in self.pads:
+                        if other is p or other.net == p.net:
                             continue
-                        # stub clearance against other-net pads
-                        for other in self.pads:
-                            if other is p or other.net == p.net:
-                                continue
-                            if other.seg_dist(p.x, p.y, sx, sy) < CLEAR + TRACE_W / 2 + 0.02:
-                                break
-                        else:
-                            d = math.hypot(sx - p.x, sy - p.y)
-                            if best is None or d < best[0]:
-                                best = (d, xx, yy)
+                        if other.seg_dist(p.x, p.y, sx, sy) < CLEAR + TRACE_W / 2 + 0.02:
+                            break
+                    else:
+                        d = math.hypot(sx - p.x, sy - p.y)
+                        score = (d, self._track_penalty(yy * NX + xx, layer))
+                        if best is None or score < best[0]:
+                            best = (score, xx, yy)
             if best:
-                return best[1], best[2]
+                res = (best[1], best[2])
+                self._anchor_cache[key] = res
+                return res
+        self._anchor_cache[key] = None
         return None
-
-    def _free(self, layer, gx, gy, nid):
-        return (self.pad_owner[layer, gy, gx] in (0, nid)
-                and self.trk_owner[layer, gy, gx] in (0, nid))
-
-    def _via_ok(self, gx, gy, nid):
-        return (self.via_pad_owner[0, gy, gx] in (0, nid)
-                and self.via_pad_owner[1, gy, gx] in (0, nid)
-                and self.via_trk_owner[0, gy, gx] in (0, nid)
-                and self.via_trk_owner[1, gy, gx] in (0, nid)
-                and self.via_via_owner[gy, gx] in (0, nid))
 
     def astar(self, sources: set[int], targets: set[int], nid: int,
               layer_cost=(1.0, 1.0), via_cost=VIA_COST):
         """A* from the routed tree (sources) to a terminal anchor (targets)."""
-        tg = [(n // NCELL, (n % NCELL) // NX, (n % NCELL) % NX) for n in targets]
-        tx, ty = tg[0][2], tg[0][1]
+        tx = next(iter(targets)) % NX
+        ty = (next(iter(targets)) % NCELL) // NX
+        dcoef = DIAG / PITCH - 1.0
 
         def h(gx, gy):
             dx, dy = abs(gx - tx), abs(gy - ty)
-            return max(dx, dy) + (DIAG / PITCH - 1.0) * min(dx, dy)
+            return max(dx, dy) + dcoef * min(dx, dy)
 
         heap = []
         gscore = {}
@@ -342,6 +424,11 @@ class Router:
         dirs = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
                 (1, 1, DIAG / PITCH), (1, -1, DIAG / PITCH),
                 (-1, 1, DIAG / PITCH), (-1, -1, DIAG / PITCH))
+        pad0, pad1 = self.base_pad_owner
+        vp0, vp1 = self.base_via_pad_owner
+        edge = self.edge_ok
+        ct0, ct1 = self.cost_trk
+        cv = self.cost_via
         while heap:
             _f, g, cur = heapq.heappop(heap)
             if g > gscore.get(cur, 1e18) + 1e-9:
@@ -350,30 +437,40 @@ class Router:
                 goal = cur
                 break
             expansions += 1
-            if expansions > 450000:
+            if expansions > 180000:
                 break
             l = cur // NCELL
             rem = cur % NCELL
             gy, gx = rem // NX, rem % NX
+            pad = pad0 if l == 0 else pad1
+            ct = ct0 if l == 0 else ct1
+            lc = layer_cost[l]
             for dx, dy, cost in dirs:
                 nx, ny = gx + dx, gy + dy
                 if not (0 <= nx < NX and 0 <= ny < NY):
                     continue
-                if not self._free(l, nx, ny, nid):
+                pos = ny * NX + nx
+                if not edge[pos]:
                     continue
-                if dx and dy and not (self._free(l, gx + dx, gy, nid)
-                                      and self._free(l, gx, gy + dy, nid)):
+                o = pad[pos]
+                if o and o != nid:
                     continue
-                nb = l * NCELL + ny * NX + nx
-                ng = g + cost * layer_cost[l]
+                if dx and dy:
+                    o1 = pad[gy * NX + nx]
+                    o2 = pad[ny * NX + gx]
+                    if (o1 and o1 != nid) or (o2 and o2 != nid):
+                        continue
+                nb = l * NCELL + pos
+                ng = g + cost * lc * ct[pos]
                 if ng < gscore.get(nb, 1e18) - 1e-9:
                     gscore[nb] = ng
                     parent[nb] = cur
                     heapq.heappush(heap, (ng + h(nx, ny), ng, nb))
-            ol = 1 - l
-            if self._via_ok(gx, gy, nid):
-                nb = ol * NCELL + gy * NX + gx
-                ng = g + via_cost
+            pos = gy * NX + gx
+            if (vp0[pos] in (0, nid) and vp1[pos] in (0, nid)):
+                ol = 1 - l
+                nb = ol * NCELL + pos
+                ng = g + via_cost * cv[pos]
                 if ng < gscore.get(nb, 1e18) - 1e-9:
                     gscore[nb] = ng
                     parent[nb] = cur
@@ -386,15 +483,13 @@ class Router:
         path.reverse()
         return path, expansions
 
-    def _add_path(self, path, nid, terminal: Pad):
+    def _add_path(self, path, nid, terminal: Pad, segs: list, vias: list):
         """Emit track segments, vias and the exact pad-to-grid stub."""
-        # stub from pad centre to anchor on the layer where the path arrived
         last = path[-1]
         ax, ay = self._xy(last % NX, (last % NCELL) // NX)
         if math.hypot(ax - terminal.x, ay - terminal.y) > 0.005:
-            self._emit_segment(terminal.x, terminal.y, ax, ay, last // NCELL, nid)
+            self._emit_segment(terminal.x, terminal.y, ax, ay, last // NCELL, nid, segs)
 
-        # convert grid path into collinear runs + vias
         i = 0
         while i < len(path) - 1:
             l1 = path[i] // NCELL
@@ -403,12 +498,10 @@ class Router:
             gx2, gy2 = path[i + 1] % NX, (path[i + 1] % NCELL) // NX
             if l1 != l2:
                 vx, vy = self._xy(gx1, gy1)
-                # skip via if inside a through-hole pad of this net
                 inside = any(p.net == terminal.net and p.through and p.dist(vx, vy) <= 0.02
                              for p in self.pads)
                 if not inside:
-                    self.vias.append((vx, vy, nid))
-                    self._mark_via(gx1, gy1, nid)
+                    vias.append((vx, vy, nid))
                 i += 1
                 continue
             dx, dy = gx2 - gx1, gy2 - gy1
@@ -424,22 +517,21 @@ class Router:
                 j += 1
             sx, sy = self._xy(gx1, gy1)
             ex, ey = self._xy(path[j] % NX, (path[j] % NCELL) // NX)
-            self._emit_segment(sx, sy, ex, ey, l1, nid)
+            self._emit_segment(sx, sy, ex, ey, l1, nid, segs)
             i = j
 
-    def _emit_segment(self, x1, y1, x2, y2, layer, nid):
+    def _emit_segment(self, x1, y1, x2, y2, layer, nid, segs):
         if math.hypot(x2 - x1, y2 - y1) < 0.005:
             return
-        self.segments.append((round(x1, 4), round(y1, 4),
-                              round(x2, 4), round(y2, 4), layer, nid))
-        self._mark_segment(x1, y1, x2, y2, layer, nid)
+        segs.append((round(x1, 4), round(y1, 4),
+                     round(x2, 4), round(y2, 4), layer, nid))
 
     def route_net(self, name: str) -> tuple[int, int]:
         nid = self.net_id[name]
         terms = [p for p in self.pads if p.net == name]
+        self.remove_net(nid)
         if len(terms) < 2:
             return 0, 0
-        # order terminals by nearest-neighbour from the first pad
         ordered = [terms[0]]
         remaining = terms[1:]
         while remaining:
@@ -447,25 +539,24 @@ class Router:
             nxt = min(remaining, key=lambda p: math.hypot(p.x - last.x, p.y - last.y))
             remaining.remove(nxt)
             ordered.append(nxt)
-        # anchors per terminal and layer
         anchors = []
         for p in ordered:
             a = {}
-            for l, lname in enumerate(LAYERS):
-                if "F.Cu" in p.layers and l == 0 or p.through or ("B.Cu" in p.layers and l == 1):
+            for l in (0, 1):
+                if ("F.Cu" in p.layers and l == 0 or p.through or ("B.Cu" in p.layers and l == 1)):
                     cell = self._anchor(p, nid, l)
                     if cell:
                         a[l] = cell
             if not a:
-                return -1, 0            # failed to place terminal anchor
+                self.add_net(nid, [], [])
+                return -1, 0
             anchors.append(a)
 
         def node(l, cell):
             return l * NCELL + cell[1] * NX + cell[0]
 
-        tree = set()
-        for l, cell in anchors[0].items():
-            tree.add(node(l, cell))
+        tree = {node(l, cell) for l, cell in anchors[0].items()}
+        segs, vias = [], []
         failed = 0
         expansions = 0
         for idx in range(1, len(ordered)):
@@ -478,42 +569,199 @@ class Router:
             if path is None:
                 failed += 1
                 continue
-            self._add_path(path, nid, ordered[idx])
-            for n in path:
-                tree.add(n)
+            self._add_path(path, nid, ordered[idx], segs, vias)
+            tree.update(path)
             for l, cell in anchors[idx].items():
                 tree.add(node(l, cell))
+        self.add_net(nid, segs, vias)
         return failed, expansions
 
-    def route_all(self):
-        # Ground first (B.Cu backbone), then increasing-MST-length nets
-        def mst_len(net):
-            pts = [(p.x, p.y) for p in self.pads if p.net == net]
-            if len(pts) < 2:
-                return 0.0
-            used = {0}
-            total = 0.0
-            while len(used) < len(pts):
-                d, j = min(((math.hypot(pts[i][0] - pts[k][0], pts[i][1] - pts[k][1]), k)
-                            for i in used for k in range(len(pts)) if k not in used),
-                           key=lambda t: t[0])
-                total += d
-                used.add(j)
-            return total
+    # ------------------------------------------------------------------
+    # Negotiated-congestion driver
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _mst_len(pads, net):
+        pts = [(p.x, p.y) for p in pads if p.net == net]
+        if len(pts) < 2:
+            return 0.0
+        used = {0}
+        total = 0.0
+        while len(used) < len(pts):
+            d, j = min(((math.hypot(pts[i][0] - pts[k][0], pts[i][1] - pts[k][1]), k)
+                        for i in used for k in range(len(pts)) if k not in used),
+                       key=lambda t: t[0])
+            total += d
+            used.add(j)
+        return total
 
-        qfn_nets = {p.net for p in self.pads if p.ref in ("U2", "U6") and p.net}
-        order = ["GND"] + sorted(
-            (n for n in self.net_names if n != "GND"),
-            key=lambda n: (0 if n in qfn_nets else 1, mst_len(n), n))
+    # ------------------------------------------------------------------
+    # Exact geometric conflict detection (PathFinder-like rip-up driver)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _pt_seg_dist(px, py, x1, y1, x2, y2):
+        vx, vy = x2 - x1, y2 - y1
+        l2 = vx * vx + vy * vy
+        t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+        return math.hypot(px - x1 - t * vx, py - y1 - t * vy)
+
+    @classmethod
+    def _seg_seg_dist(cls, x1, y1, x2, y2, u1, v1, u2, v2):
+        def cross(ax, ay, bx, by):
+            return ax * by - ay * bx
+        r_x, r_y = x2 - x1, y2 - y1
+        s_x, s_y = u2 - u1, v2 - v1
+        den = cross(r_x, r_y, s_x, s_y)
+        qpx, qpy = u1 - x1, v1 - y1
+        if abs(den) > 1e-12:
+            t = cross(qpx, qpy, s_x, s_y) / den
+            u = cross(qpx, qpy, r_x, r_y) / den
+            if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+                return 0.0
+        return min(cls._pt_seg_dist(x1, y1, u1, v1, u2, v2),
+                   cls._pt_seg_dist(x2, y2, u1, v1, u2, v2),
+                   cls._pt_seg_dist(u1, v1, x1, y1, x2, y2),
+                   cls._pt_seg_dist(u2, v2, x1, y1, x2, y2))
+
+    def _conflicts(self, pres_fac: float) -> tuple[int, set[int]]:
+        """Find exact clearance violations between different nets and update costs."""
+        for l in (0, 1):
+            self.bad_trk[l] = [0.0] * NCELL
+            self.h_trk[l] = [max(0.0, v - 0.02) for v in self.h_trk[l]]
+        self.bad_via = [0.0] * NCELL
+        self.h_via = [max(0.0, v - 0.02) for v in self.h_via]
+        segs = [s for segs, _ in self.routes.values() for s in segs]
+        vias = [v for _, vias in self.routes.values() for v in vias]
+        d_tt = TRACE_W + CLEAR - 0.005
+        d_tv = TRACE_W / 2 + VIA_D / 2 + CLEAR - 0.005
+        d_vv = VIA_D + CLEAR - 0.005
+        B = 2.0
+        nb_x = int(math.ceil(spec.BOARD_WIDTH / B)) + 1
+        nb_y = int(math.ceil(spec.BOARD_HEIGHT / B)) + 1
+
+        def buckets(x1, y1, x2, y2, r):
+            bx1 = max(0, int((min(x1, x2) - r) // B))
+            bx2 = min(nb_x - 1, int((max(x1, x2) + r) // B))
+            by1 = max(0, int((min(y1, y2) - r) // B))
+            by2 = min(nb_y - 1, int((max(y1, y2) + r) // B))
+            return [(by * nb_x + bx) for by in range(by1, by2 + 1)
+                    for bx in range(bx1, bx2 + 1)]
+
+        grid: dict[int, list[int]] = {}
+        for i, (x1, y1, x2, y2, l, nid) in enumerate(segs):
+            for b in buckets(x1, y1, x2, y2, d_tt / 2 + 0.1):
+                grid.setdefault(b, []).append(i)
+        total = 0
+        bad_nets: set[int] = set()
+
+        def mark_seg(s):
+            x1, y1, x2, y2, l, nid = s
+            for c in self._cells_segment(x1, y1, x2, y2, 0.20):
+                self.bad_trk[l][c] = 1.0
+                self.h_trk[l][c] += 0.4
+
+        def mark_via(v):
+            x, y, nid = v
+            gx = int(round(self._gx(x)))
+            gy = int(round(self._gy(y)))
+            p = gy * NX + gx
+            self.bad_via[p] = 1.0
+            self.h_via[p] += 0.4
+            for c in self._cells_segment(x, y, x, y, 0.35):
+                self.bad_trk[0][c] = 1.0
+                self.bad_trk[1][c] = 1.0
+                self.h_trk[0][c] += 0.2
+                self.h_trk[1][c] += 0.2
+
+        # track-to-track on the same layer
+        seen = set()
+        for i, a in enumerate(segs):
+            x1, y1, x2, y2, l, nid = a
+            for b in buckets(x1, y1, x2, y2, d_tt / 2 + 0.1):
+                for j in grid.get(b, ()):
+                    if j <= i:
+                        continue
+                    pair = (i, j)
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    u1, v1, u2, v2, ln, nid2 = segs[j]
+                    if ln != l or nid == nid2:
+                        continue
+                    if (max(x1, x2) + d_tt < min(u1, u2) or max(u1, u2) + d_tt < min(x1, x2)
+                            or max(y1, y2) + d_tt < min(v1, v2) or max(v1, v2) + d_tt < min(y1, y2)):
+                        continue
+                    if self._seg_seg_dist(x1, y1, x2, y2, u1, v1, u2, v2) < d_tt:
+                        total += 1
+                        bad_nets.update((nid, nid2))
+                        mark_seg(a)
+                        mark_seg(segs[j])
+        # via-to-track (both copper layers)
+        for v in vias:
+            vx, vy, vnid = v
+            for b in buckets(vx, vy, vx, vy, d_tv + 0.1):
+                for j in grid.get(b, ()):
+                    x1, y1, x2, y2, l, nid = segs[j]
+                    if vnid == nid:
+                        continue
+                    if self._pt_seg_dist(vx, vy, x1, y1, x2, y2) < d_tv:
+                        total += 1
+                        bad_nets.update((vnid, nid))
+                        mark_via(v)
+                        mark_seg(segs[j])
+        # via-to-via
+        for i, a in enumerate(vias):
+            for j in range(i + 1, len(vias)):
+                b = vias[j]
+                if a[2] == b[2]:
+                    continue
+                if math.hypot(a[0] - b[0], a[1] - b[1]) < d_vv:
+                    total += 1
+                    bad_nets.update((a[2], b[2]))
+                    mark_via(a)
+                    mark_via(b)
+        for l in (0, 1):
+            bt = self.bad_trk[l]
+            ht = self.h_trk[l]
+            ct = self.cost_trk[l]
+            for p in range(NCELL):
+                ct[p] = 1.0 + pres_fac * bt[p] + ht[p]
+        cv = self.cost_via
+        bv = self.bad_via
+        hv = self.h_via
+        for p in range(NCELL):
+            cv[p] = 1.0 + 2.0 * pres_fac * bv[p] + hv[p]
+        return total, bad_nets
+
+    def route_all(self, max_iter=14):
+        power = {"GND", "+1V2", "+2V5", "+3V3", "+5V_USB", "+1V8_CORE"}
+        lengths = {n: self._mst_len(self.pads, n) for n in self.net_names}
+        signals = sorted((n for n in self.net_names if n not in power),
+                         key=lambda n: (lengths[n], n))
+        order = signals + ["+1V2", "+2V5", "+3V3", "+5V_USB", "+1V8_CORE", "GND"]
         t0 = time.time()
-        total_fail = 0
-        for i, net in enumerate(order, 1):
-            failed, ex = self.route_net(net)
-            total_fail += failed
-            print(f"  [{i:2d}/{len(order)}] {net:16s} pads={sum(1 for p in self.pads if p.net == net):3d} "
-                  f"failed={failed} exp={ex:7d}")
+        pres_fac = 4.0
+        for it in range(1, max_iter + 1):
+            failed = {}
+            for net in order:
+                f, _ = self.route_net(net)
+                if f:
+                    failed[net] = f
+            conflicts, bad_nets = self._conflicts(pres_fac)
+            print(f"  pass {it:2d}: unrouted={sum(failed.values()):3d} "
+                  f"conflicts={conflicts:4d} nets={len(bad_nets):2d} "
+                  f"vias={sum(len(v) for _, v in self.routes.values()):3d} "
+                  f"fac={pres_fac:.0f} elapsed={time.time() - t0:.1f}s", flush=True)
+            if conflicts == 0 and not failed:
+                break
+            pres_fac = min(20000.0, pres_fac * 3.5)
+            bad = set(failed) | {self.id_net[n] for n in bad_nets}
+            rest = [n for n in order if n not in bad]
+            order = sorted(bad, key=lambda n: (-failed.get(n, 0), lengths[n])) + rest
+        self.flatten()
+        total_fail = sum(1 for n in self.net_names if len(self.routes[self.net_id[n]][0]) == 0
+                         and sum(1 for p in self.pads if p.net == n) > 1)
         print(f"routed {len(self.segments)} track segments, {len(self.vias)} vias "
-              f"in {time.time() - t0:.1f}s; unrouted terminals={total_fail}")
+              f"in {time.time() - t0:.1f}s; unrouted nets={total_fail}", flush=True)
         return total_fail
 
 
@@ -526,14 +774,16 @@ def _fp_board(doc, c, net_id):
                                     and len(x) > 1 and x[1] == "F.Cu")]
     fx, fy, frot = c["pcb"]
     at = ["at", fx, fy] if frot == 0 else ["at", fx, fy, frot]
-    out = [fp[0], ["layer", "F.Cu"], ["uuid", q(new_uuid())], at]
+    out = ["footprint", fp[0], ["layer", q("F.Cu")], ["uuid", q(new_uuid())], at]
     for x in fp[1:]:
         if isinstance(x, list) and x and x[0] == "property" and len(x) >= 3:
             x = list(x)
             if x[1] == "Reference":
                 x[2] = q(c["ref"])
                 # hide silkscreen reference to keep assembly text off pads
-                x.insert(4, ["hide", "yes"])
+                layer_i = next((i for i, v in enumerate(x)
+                                if isinstance(v, list) and v and v[0] == "layer"), 3)
+                x.insert(layer_i + 1, ["hide", "yes"])
             elif x[1] == "Value":
                 x[2] = q(c["value"])
             out.append(x)
@@ -652,8 +902,8 @@ def build_board(router: Router, footprints: list[dict]) -> list:
                 ["connect_pads", ["clearance", CLEAR]],
                 ["min_thickness", 0.20],
                 ["filled_areas_thickness", "no"],
-                ["island_removal_mode", 1],
-                ["fill", "yes", ["thermal_gap", 0.30], ["thermal_bridge_width", 0.35]],
+                ["fill", "yes", ["thermal_gap", 0.30], ["thermal_bridge_width", 0.35],
+                 ["island_removal_mode", 1], ["island_area_min", 10]],
                 ["polygon", ["pts",
                              ["xy", 0.5, 0.5], ["xy", W - 0.5, 0.5],
                              ["xy", W - 0.5, H - 0.5], ["xy", 0.5, H - 0.5]]]])
@@ -665,12 +915,12 @@ def generate(out_path: str) -> None:
     footprints, pads = load_pads()
     router = Router(pads)
     print(f"spec: {len(footprints)} footprints, {len(pads)} copper pads, "
-          f"{len(spec.NETS)} nets, grid {NX}x{NY} @ {PITCH}mm")
+          f"{len(spec.NETS)} nets, grid {NX}x{NY} @ {PITCH}mm", flush=True)
     failed = router.route_all()
     board = build_board(router, footprints)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(dump(board) + "\n")
-    print(f"wrote {out_path} ({len(board)} top-level items, unrouted terminals={failed})")
+    print(f"wrote {out_path} ({len(board)} top-level items, unrouted nets={failed})", flush=True)
 
 
 if __name__ == "__main__":

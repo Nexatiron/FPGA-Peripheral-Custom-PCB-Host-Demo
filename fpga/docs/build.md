@@ -97,7 +97,7 @@ The script performs, into `fpga/build/`:
 To synthesize without nextpnr (useful when only Yosys is installed):
 
 ```bash
-yosys -p "synth_ice40 -top sensor_hub_top -stat -json /tmp/opencode/sensor_hub_top.json" \
+mkdir -p fpga/build && yosys -p "synth_ice40 -top sensor_hub_top -stat -json fpga/build/sensor_hub_top.json" \
     fpga/rtl/*.v
 ```
 
@@ -136,8 +136,8 @@ configuration pins (`FLASH_SCK`, `FLASH_SO`, `FLASH_SI`, `FLASH_CS_N`).
    ```bash
    iceprog -d i:0x0403:0x6014:c fpga/build/sensor_hub_top.bin
    # Optional read-back check into a file:
-   iceprog -d i:0x0403:0x6014:c -r /tmp/opencode/readback.bin -o 0x00000 -l 0x10000
-   cmp fpga/build/sensor_hub_top.bin /tmp/opencode/readback.bin
+   iceprog -d i:0x0403:0x6014:c -r fpga/build/readback.bin -o 0x00000 -l 0x10000
+   cmp fpga/build/sensor_hub_top.bin fpga/build/readback.bin
    ```
 
    `iceprog` asserts `~CRESET` (via FT232H `ACBUS0`), writes/erases the flash,
